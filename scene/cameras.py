@@ -18,6 +18,7 @@ from PIL import Image
 from utils.general_utils import PILtoTorch
 import os, cv2
 import torch.nn.functional as F
+from pathlib import Path
 
 def dilate(bin_img, ksize=6):
     pad = (ksize - 1) // 2
@@ -29,8 +30,11 @@ def erode(bin_img, ksize=12):
     out = 1 - dilate(1 - bin_img, ksize)
     return out
 
-def process_image(image_path, resolution, ncc_scale):
+def process_image(image_path, resolution, ncc_scale, mask_gt=False):
     image = Image.open(image_path)
+    img_path = Path(image_path)
+    parent_dir = img_path.parent
+    mask_path = parent_dir / (img_path.stem + "_alpha.png")
     if len(image.split()) > 3:
         resized_image_rgb = torch.cat([PILtoTorch(im, resolution) for im in image.split()[:3]], dim=0)
         loaded_mask = PILtoTorch(image.split()[3], resolution)
@@ -40,12 +44,15 @@ def process_image(image_path, resolution, ncc_scale):
             resized_image_rgb = torch.cat([PILtoTorch(im, ncc_resolution) for im in image.split()[:3]], dim=0)
     else:
         resized_image_rgb = PILtoTorch(image, resolution)
-        loaded_mask = None
+        loaded_mask = PILtoTorch(Image.open(mask_path), resolution) if mask_path.exists() else None
         gt_image = resized_image_rgb
         if ncc_scale != 1.0:
             ncc_resolution = (int(resolution[0]/ncc_scale), int(resolution[1]/ncc_scale))
             resized_image_rgb = PILtoTorch(image, ncc_resolution)
     gray_image = (0.299 * resized_image_rgb[0] + 0.587 * resized_image_rgb[1] + 0.114 * resized_image_rgb[2])[None]
+    if mask_gt and loaded_mask is not None:
+        gt_image *= loaded_mask
+        gray_image *= loaded_mask
     return gt_image, gray_image, loaded_mask
 
 class Camera(nn.Module):
@@ -54,7 +61,8 @@ class Camera(nn.Module):
                  image_path, image_name, uid,
                  trans=np.array([0.0, 0.0, 0.0]), scale=1.0, 
                  ncc_scale=1.0,
-                 preload_img=True, data_device = "cuda"
+                 preload_img=True, data_device = "cuda",
+                 mask_gt=False,
                  ):
         super(Camera, self).__init__()
         self.uid = uid
@@ -85,10 +93,10 @@ class Camera(nn.Module):
         self.preload_img = preload_img
         self.ncc_scale = ncc_scale
         if self.preload_img:
-            gt_image, gray_image, loaded_mask = process_image(self.image_path, self.resolution, ncc_scale)
+            gt_image, gray_image, loaded_mask = process_image(self.image_path, self.resolution, ncc_scale, mask_gt)
             self.original_image = gt_image.to(self.data_device)
             self.original_image_gray = gray_image.to(self.data_device)
-            self.mask = loaded_mask
+            self.mask = loaded_mask.to(self.data_device)
 
 
         self.zfar = 100.0

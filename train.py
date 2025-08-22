@@ -443,7 +443,10 @@ def training_report(tb_writer, iteration, Ll1, loss, l1_loss, elapsed, testing_i
                 psnr_test = 0.0
                 for idx, viewpoint in enumerate(config['cameras']):
                     out = renderFunc(viewpoint, scene.gaussians, *renderArgs, app_model=app_model)
+                    alpha_mask = viewpoint.mask.cuda() > 0.5
                     image = out["render"]
+                    normal_map = convert_normal_for_save(out["rendered_normal"], viewpoint)
+                    normal_map = torch.where(alpha_mask, normal_map, 1.0)
                     if 'app_image' in out:
                         image = out['app_image']
                     image = torch.clamp(image, 0.0, 1.0)
@@ -451,6 +454,7 @@ def training_report(tb_writer, iteration, Ll1, loss, l1_loss, elapsed, testing_i
                     gt_image = torch.clamp(gt_image.to("cuda"), 0.0, 1.0)
                     if tb_writer and (idx < 5):
                         tb_writer.add_images(config['name'] + "_view_{}/render".format(viewpoint.image_name), image[None], global_step=iteration)
+                        tb_writer.add_images(config['name'] + "_view_{}/normal".format(viewpoint.image_name), normal_map[None], global_step=iteration)
                         if iteration == testing_iterations[0]:
                             tb_writer.add_images(config['name'] + "_view_{}/ground_truth".format(viewpoint.image_name), gt_image[None], global_step=iteration)
                     l1_test += l1_loss(image, gt_image).mean().double()
@@ -467,6 +471,28 @@ def training_report(tb_writer, iteration, Ll1, loss, l1_loss, elapsed, testing_i
             tb_writer.add_scalar('total_points', scene.gaussians.get_xyz.shape[0], iteration)
         torch.cuda.empty_cache()
 
+def convert_normal_for_save(normal_map, viewpoint, world_space=False):
+    # normal_map is a tensor of shape (3, H, W)
+
+    # Flatten and normalize normals
+    normals = normal_map.permute(1, 2, 0).view(-1, 3).clone() # (H * W, 3)
+    valid_mask = ~(normals == 0).all(dim=1)
+    normals = torch.nn.functional.normalize(normals, dim=1, p=2)
+
+    # Apply Y-up and Z-back coordinate fix
+    T = torch.tensor([[1, 0, 0], [0, -1, 0], [0, 0, -1]], dtype=normals.dtype, device=normals.device)
+    normals[~valid_mask] = normals[~valid_mask] @ T.T
+
+    if world_space:
+        normals[valid_mask] = normals[valid_mask] @ viewpoint.world_view_transform[:3, :3]
+    else:
+        normals[valid_mask] = normals[valid_mask] @ T.T
+
+    # Adjust range
+    normals = normals * 0.5 + 0.5 # [-1, 1] -> [0, 1]
+    H, W = viewpoint.image_height, viewpoint.image_width
+    return normals.reshape(H, W, 3).permute(2, 0, 1)
+
 if __name__ == "__main__":
     torch.set_num_threads(8)
     # Set up command line argument parser
@@ -478,7 +504,7 @@ if __name__ == "__main__":
     parser.add_argument('--port', type=int, default=6007)
     parser.add_argument('--debug_from', type=int, default=-100)
     parser.add_argument('--detect_anomaly', action='store_true', default=False)
-    parser.add_argument("--test_iterations", nargs="+", type=int, default=[7_000, 30_000])
+    parser.add_argument("--test_iterations", nargs="+", type=int, default=[7_000, 10_000, 15_000, 20_000, 25_000, 30_000])
     parser.add_argument("--save_iterations", nargs="+", type=int, default=[7_000, 30_000])
     parser.add_argument("--quiet", action="store_true")
     parser.add_argument("--checkpoint_iterations", nargs="+", type=int, default=[])

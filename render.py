@@ -27,6 +27,7 @@ import open3d as o3d
 from scene.app_model import AppModel
 import copy
 from collections import deque
+from PIL import Image
 
 def clean_mesh(mesh, min_len=1000):
     with o3d.utility.VerbosityContextManager(o3d.utility.VerbosityLevel.Debug) as cm:
@@ -62,6 +63,44 @@ def post_process_mesh(mesh, cluster_to_keep=1):
     print("num vertices post {}".format(len(mesh_0.vertices)))
     return mesh_0
 
+def convert_normal_for_save(normal_map, viewpoint, world_space=False):
+    # normal_map is a tensor of shape (3, H, W)
+
+    # Flatten and normalize normals
+    normals = normal_map.permute(1, 2, 0).view(-1, 3).clone() # (H * W, 3)
+    valid_mask = ~(normals == 0).all(dim=1)
+    normals = torch.nn.functional.normalize(normals, dim=1, p=2)
+
+    # Apply Y-up and Z-back coordinate fix
+    T = torch.tensor([[1, 0, 0], [0, -1, 0], [0, 0, -1]], dtype=normals.dtype, device=normals.device)
+    normals[~valid_mask] = normals[~valid_mask] @ T.T
+
+    if world_space:
+        normals[valid_mask] = normals[valid_mask] @ viewpoint.world_view_transform[:3, :3]
+    else:
+        normals[valid_mask] = normals[valid_mask] @ T.T
+
+    # Adjust range
+    normals = normals * 0.5 + 0.5 # [-1, 1] -> [0, 1]
+    H, W = viewpoint.image_height, viewpoint.image_width
+    return normals.reshape(H, W, 3).permute(2, 0, 1)
+
+def map_to_rgba(map, alpha):
+    tensor_map = (map * 255).byte()
+    alpha_map = (alpha * 255).byte()
+
+    tensor_np = tensor_map.cpu().numpy()
+    alpha_np = alpha_map.cpu().numpy()
+
+    if tensor_np.shape[0] == 3:
+        rgba_np = np.concatenate((tensor_np, alpha_np), axis=0)
+    else:
+        rgba_np = np.concatenate((tensor_np, tensor_np, tensor_np, alpha_np), axis=0)
+
+    rgba_np = np.transpose(rgba_np, (1, 2, 0))
+    image = Image.fromarray(rgba_np, 'RGBA')
+    return image
+
 def render_set(model_path, name, iteration, views, scene, gaussians, pipeline, background, 
                app_model=None, max_depth=5.0, volume=None, use_depth_filter=False):
     gts_path = os.path.join(model_path, name, "ours_{}".format(iteration), "gt")
@@ -92,6 +131,8 @@ def render_set(model_path, name, iteration, views, scene, gaussians, pipeline, b
         normal = normal/(normal.norm(dim=-1, keepdim=True)+1.0e-8)
         normal = normal.detach().cpu().numpy()
         normal = ((normal+1) * 127.5).astype(np.uint8).clip(0, 255)
+        # normal = convert_normal_for_save(out["rendered_normal"], view, True).cpu() # (3, H, W)
+        # map_to_rgba(normal, view.alpha_mask).save(os.path.join(render_normal_path, view.image_name + ".png"))
 
         if name == 'test':
             torchvision.utils.save_image(gt.clamp(0.0, 1.0), os.path.join(gts_path, view.image_name + ".png"))
